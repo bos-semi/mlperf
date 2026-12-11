@@ -1,9 +1,9 @@
 """
 TTNN backend for MLPerf Inference
-Supports: resnet50, vit, yolov8s
+Supports: resnet50, vit, yolov8s, deeplabv3plus
 
 This file implements a modular backend for MLPerf inference using TTNN.
-Each model type (resnet50, vit, yolov8s) is handled by a dedicated runner class.
+Each model type is handled by a dedicated runner class.
 The BackendTTNN class acts as a unified interface, delegating all model-specific logic to the appropriate runner.
 """
 
@@ -19,12 +19,14 @@ if _TT_METAL_ROOT not in sys.path:
 import importlib
 import threading
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 import numpy as np
 import torch
 import ttnn
 
 import backend
+from dataset import Dataset
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -99,7 +101,7 @@ class BaseTTNNModelRunner(ABC):
         pass
 
     @abstractmethod
-    def load(self):
+    def load(self, model_path=None):
         pass
 
     @abstractmethod
@@ -154,9 +156,9 @@ class ResNet50Runner(ClassificationModelRunner):
         super().__init__(device, batch_size, use_trace, use_2cq)
         self._model = None
 
-    def load(self):
+    def load(self, model_path=None):
         # Load the ResNet50 model using the provided utility function.
-        from models.bos_model.demo.model_task.classification.model_utils import get_model
+        from models.demo.model_task.classification.model_utils import get_model
 
         self._model = get_model(
             self.device,
@@ -171,7 +173,7 @@ class ResNet50Runner(ClassificationModelRunner):
 
     def prepare_sample(self, numpy_img: np.ndarray):
         # Convert numpy image to folded TTNN host tensor for ResNet50.
-        from models.bos_model.resnet50.tt.Utils import fold_like_ttnn
+        from models.vision.resnet50.tt.Utils import fold_like_ttnn
 
         sample = torch.from_numpy(numpy_img).to(torch.bfloat16).unsqueeze(0)
         tt_host = fold_like_ttnn(
@@ -252,18 +254,13 @@ class ViTRunner(ClassificationModelRunner):
         self._pending_output_dram = None    # DRAM tensor waiting for DtoH
         self._pending_output_drams = []     # keep-alive until synchronize
 
-    def load(self):
+    def load(self, model_path=None):
         # Load the ViT model and perform warmup and trace capture.
-        from models.bos_model.demo.model_task.classification.model_utils import get_model
+        from transformers import ViTForImageClassification
+        from models.vision.vit.ttnn_optimized_sharded_vit_a0 import TtViT
 
-        self._vit = get_model(
-            self.device,
-            "google/vit-base-patch16-224",
-            self.batch_size,
-            self.use_trace,
-            self.use_2cq,
-            [True, False],
-        )
+        reference = ViTForImageClassification.from_pretrained("google/vit-base-patch16-224").eval()
+        self._vit = TtViT(self.device, self.batch_size, reference)
 
         self._warmup()
         self._trace_capture()
@@ -483,10 +480,10 @@ class YoloV8sRunner(DetectionModelRunner):
         self._trace_id = None
         self._image_res = None
 
-    def load(self):
+    def load(self, model_path=None):
         # Load the YOLOv8s model, decoder, and NMS utility. Capture trace if enabled.
-        from models.bos_model.yolov8s.yolov8s import YoloV8, Detect
-        from models.bos_model.yolov8s.configs.yolov8s_256x256 import layer_configs
+        from models.vision.yolov8s.yolov8s import YoloV8, Detect
+        from models.vision.yolov8s.configs.yolov8s_256x256 import layer_configs
 
         self._model = YoloV8(
             device=self.device,
@@ -512,7 +509,7 @@ class YoloV8sRunner(DetectionModelRunner):
 
     def prepare_sample(self, numpy_img: np.ndarray):
         # Convert numpy image to TTNN host tensor for YOLOv8s, including resizing and normalization.
-        from models.bos_model.yolov8s.utilities.utility_functions import setup_l1_sharded_input
+        from models.vision.yolov8s.utilities.utility_functions import setup_l1_sharded_input
 
         sample = torch.from_numpy(numpy_img).to(torch.bfloat16).unsqueeze(0)
 
@@ -581,7 +578,7 @@ class YoloV8sRunner(DetectionModelRunner):
 
     def _trace_capture(self):
         # Capture a trace for YOLOv8s inference.
-        from models.bos_model.yolov8s.utilities.utility_functions import setup_l1_sharded_input
+        from models.vision.yolov8s.utilities.utility_functions import setup_l1_sharded_input
 
         dummy = torch.zeros([self.batch_size, 3, self._image_size, self._image_size], dtype=torch.float32)
         tt_host, mem_cfg = setup_l1_sharded_input(self.device, dummy)
@@ -599,6 +596,266 @@ class YoloV8sRunner(DetectionModelRunner):
             ttnn.release_trace(self.device, self._trace_id)
 
 
+class SegmentationImages(Dataset):
+    def __init__(self, data_path, image_list=None, count=None, **kwargs):
+        super().__init__()
+        root = Path(data_path).resolve()
+        if image_list:
+            paths = [root / name for name in Path(image_list).read_text().splitlines() if name.strip()]
+        else:
+            paths = sorted(
+                path for path in root.iterdir()
+                if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}
+            )
+        self.image_list = [str(path) for path in paths[:count]]
+        if not self.image_list:
+            raise ValueError(f"No images found in {root}")
+        self.label_list = np.zeros(len(self.image_list), dtype=np.uint8)
+
+    def get_item(self, index):
+        return self.image_list[index], self.label_list[index]
+
+    def get_item_loc(self, index):
+        return self.image_list[index]
+
+
+class PostProcessSegmentation:
+    def start(self):
+        pass
+
+    def __call__(self, results, ids, expected, result_dict):
+        return results
+
+
+# Reduce the class-first BFP4 output directly to a uint8 mask before readback.
+_DEEPLAB_MASK_READER = r"""#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    const auto source = TensorAccessor(TensorAccessorArgs<2>(), get_arg_val<uint32_t>(0));
+    const uint32_t tile_count = get_compile_time_arg_val(0);
+    const uint32_t classes = get_compile_time_arg_val(1);
+    const uint32_t start = get_arg_val<uint32_t>(1);
+    const uint32_t count = get_arg_val<uint32_t>(2);
+    const uint32_t bytes = get_tile_size(0);
+    for (uint32_t tile = start; tile < start + count; ++tile) {
+        cb_reserve_back(0, classes);
+        uint32_t dst = get_write_ptr(0);
+        for (uint32_t channel = 0; channel < classes; ++channel) {
+            noc_async_read_tile(channel * tile_count + tile, source, dst);
+            dst += bytes;
+        }
+        noc_async_read_barrier();
+        cb_push_back(0, classes);
+    }
+}
+"""
+
+_DEEPLAB_MASK_COMPUTE = r"""#include "api/compute/common.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/eltwise_unary/typecast.h"
+
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_binary_sfpu_params.h"
+
+inline void update_argmax(uint32_t best_tile, uint32_t next_tile, uint32_t class_tile, float channel) {
+    constexpr uint32_t tile_rows = 32;
+    sfpi::vFloat label = channel;
+#pragma GCC unroll 8
+    for (uint32_t i = 0; i < 8; ++i) {
+        sfpi::vFloat best = sfpi::dst_reg[best_tile * tile_rows];
+        sfpi::vFloat next = sfpi::dst_reg[next_tile * tile_rows];
+        sfpi::vFloat best_class = sfpi::dst_reg[class_tile * tile_rows];
+        // A strict comparison keeps the first class when quantized scores tie.
+        v_if(next > best) {
+            best = next;
+            best_class = label;
+        }
+        v_endif;
+        sfpi::dst_reg[best_tile * tile_rows] = best;
+        sfpi::dst_reg[class_tile * tile_rows] = best_class;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
+void kernel_main() {
+    constexpr uint32_t classes = get_compile_time_arg_val(0);
+    uint32_t count = get_arg_val<uint32_t>(0);
+    init_sfpu(0, 16);
+    typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::UInt8)>();
+    for (uint32_t tile = 0; tile < count; ++tile) {
+        cb_wait_front(0, classes);
+        cb_reserve_back(16, 1);
+        tile_regs_acquire();
+        copy_tile(0, 0, 0);
+        fill_tile(2, 0.0f);
+        for (uint32_t channel = 1; channel < classes; ++channel) {
+            copy_tile(0, channel, 1);
+            MATH((_llk_math_eltwise_binary_sfpu_params_<false>(
+                update_argmax, 0, 1, 2, VectorMode::RC, static_cast<float>(channel))));
+        }
+        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::UInt8)>(2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(2, 16);
+        tile_regs_release();
+        cb_push_back(16, 1);
+        cb_pop_front(0, classes);
+    }
+}
+"""
+
+_DEEPLAB_MASK_WRITER = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp"
+
+
+def _deeplab_mask(logits):
+    batch, classes, height, width = logits.shape
+    if (
+        batch != 1
+        or not 1 <= classes <= 256
+        or height % 32
+        or width % 32
+        or logits.dtype != ttnn.bfloat4_b
+        or logits.layout != ttnn.TILE_LAYOUT
+        or logits.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+    ):
+        raise ValueError("Expected batch-one, tile-aligned class-first BFP4 logits in interleaved DRAM")
+
+    tile_count = height * width // 1024
+    device = logits.device()
+    grid = device.compute_with_storage_grid_size()
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    mask = ttnn.allocate_tensor_on_device(
+        (height, width), ttnn.uint8, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    reader_args = ttnn.RuntimeArgs()
+    compute_args = ttnn.RuntimeArgs()
+    writer_args = ttnn.RuntimeArgs()
+    tiles_per_core, extra_tiles = divmod(tile_count, grid.x * grid.y)
+    start_tile = 0
+    input_address = logits.buffer_address()
+    output_address = mask.buffer_address()
+    for x in range(grid.x):
+        for y in range(grid.y):
+            count = tiles_per_core + (x * grid.y + y < extra_tiles)
+            core = ttnn.CoreCoord(x, y)
+            reader_args.append(core, [input_address, start_tile, count])
+            compute_args.append(core, [count])
+            writer_args.append(core, [output_address, count, start_tile])
+            start_tile += count
+
+    source_code = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
+    reader = ttnn.KernelDescriptor(
+        kernel_source=_DEEPLAB_MASK_READER,
+        source_type=source_code,
+        core_ranges=cores,
+        compile_time_args=[tile_count, classes, *ttnn.TensorAccessorArgs(logits).get_compile_time_args()],
+        runtime_args=reader_args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=_DEEPLAB_MASK_COMPUTE,
+        source_type=source_code,
+        core_ranges=cores,
+        compile_time_args=[classes],
+        runtime_args=compute_args,
+        config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=_DEEPLAB_MASK_WRITER,
+        core_ranges=cores,
+        compile_time_args=[16, *ttnn.TensorAccessorArgs(mask).get_compile_time_args()],
+        runtime_args=writer_args,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    buffers = [
+        ttnn.CBDescriptor(
+            total_size=tile_bytes * pages,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=tile_bytes)],
+        )
+        for index, dtype, tile_bytes, pages in (
+            (0, ttnn.bfloat4_b, 576, 2 * classes),
+            (16, ttnn.uint8, 1024, 4),
+        )
+    ]
+    return ttnn.generic_op([logits, mask], ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=buffers))
+
+
+class DeepLabV3PlusRunner(BaseTTNNModelRunner):
+    model_type = "deeplabv3plus"
+    response_dtype = np.uint8
+    pipe = None
+    failed_samples = 0
+
+    def load(self, model_path=None):
+        from models.vision.panoptic_deeplab import run_panoptic_deeplab as pdl
+
+        self.pdl = pdl
+        defaults = pdl.BACKBONE_DEFAULTS["mobilenetv2"]
+        config = pdl.get_panoptic_deeplab_config()
+        model_args = {
+            key: config[key] for key in (
+                "num_classes", "common_stride", "project_channels", "decoder_channels",
+                "sem_seg_head_channels", "ins_embed_head_channels",
+            )
+        }
+        model_args.update(backbone_name="mobilenetv2", train_size=(512, 512), model_category=pdl.DEEPLAB_V3_PLUS)
+        weights_path = defaults["weights_path"] if model_path in (None, "dummy") else model_path
+        with torch.no_grad():
+            reference = pdl.PytorchPanopticDeepLab(**model_args, weights_path=weights_path).eval()
+            params = pdl.create_panoptic_deeplab_parameters(reference, self.device, 512, 512, self.batch_size)
+            model_configs = defaults["model_configs"]()
+            model_configs.projection_weights_in_l1 = True
+            model_args["num_classes"] = reference.num_classes
+            self.model = pdl.TtPanopticDeepLab(
+                **model_args, device=self.device, parameters=pdl.fuse_conv_bn_parameters(params, eps=1e-5),
+                model_configs=model_configs,
+            )
+
+    def prepare_sample(self, path):
+        _, (sample,), dram, l1, _ = self.pdl.create_host_input_tensors(
+            self.device, 512, 512, [path], use_phase_stem=True,
+        )
+        if self.pipe is None:
+            self.pipe = self.pdl.create_pipeline_from_config(
+                self.pdl.PipelineConfig(num_command_queues=2, use_trace=False), self.model, self.device,
+                l1_input_memory_config=l1, dram_input_memory_config=dram,
+            )
+            forward = self.pipe.executor.model
+
+            def forward_with_mask(source, *, on_read_ready=None):
+                return _deeplab_mask(forward(source, on_read_ready=on_read_ready))
+
+            self.pipe.executor.model = forward_with_mask
+            self.pipe.compile(sample)
+            self.pipe.preallocate_output_tensors_on_host(1)
+        return sample
+
+    def make_batch_input(self, items):
+        return items
+
+    def predict(self, samples):
+        try:
+            (mask,) = self.pipe.enqueue(samples).pop_all()
+            return [mask.to_numpy()]
+        except Exception:
+            self.failed_samples += len(samples)
+            raise
+
+    def dummy_output(self):
+        return [np.zeros((512, 512), dtype=np.uint8)]
+
+    def release(self):
+        if self.pipe is not None:
+            self.pipe.cleanup()
+            self.pipe = None
+        self.model = None
+
+
 # ---------------------------------------------------------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -610,6 +867,7 @@ def create_model_runner(model_type, device, batch_size, use_trace=True, use_2cq=
         "resnet50": ResNet50Runner,
         "vit": ViTRunner,
         "yolov8s": YoloV8sRunner,
+        "deeplabv3plus": DeepLabV3PlusRunner,
     }
 
     if model_type not in registry:
@@ -658,11 +916,39 @@ class BackendTTNN(backend.Backend):
     def wrap_dataset(self, dataset):
         return TTNNDatasetWrapper(dataset, self)
 
+    def dataset_adapter(self):
+        if self.model_type != DeepLabV3PlusRunner.model_type:
+            raise ValueError(f"{self.model_type} does not use the segmentation image dataset")
+        return SegmentationImages, PostProcessSegmentation()
+
+    def validate_args(self, args):
+        if self.model_type == DeepLabV3PlusRunner.model_type and (
+            args.scenario != "SingleStream" or args.accuracy or args.max_batchsize != 1
+        ):
+            print("The DeepLabV3+ TTNN profile requires SingleStream performance mode and batch size 1", file=sys.stderr)
+            raise SystemExit(2)
+
+    def configure_loadgen(self, settings, user_conf):
+        if self.model_type == DeepLabV3PlusRunner.model_type and user_conf == "user.conf":
+            settings.single_stream_expected_latency_ns = 4_000_000
+            settings.min_duration_ms = 60_000
+            settings.min_query_count = 1024
+
+    @property
+    def response_dtype(self):
+        return getattr(self.model_runner, "response_dtype", np.float32)
+
     def load(self, model_path, inputs=None, outputs=None):
+        l1_small_size = 32768
+        if self.model_type == DeepLabV3PlusRunner.model_type:
+            from models.vision.panoptic_deeplab.run_panoptic_deeplab import BACKBONE_DEFAULTS
+
+            l1_small_size = BACKBONE_DEFAULTS["mobilenetv2"]["l1_small_size"]
+
         # Create TTNN device and instantiate the model runner for the selected model type.
         self.device = ttnn.CreateDevice(
             device_id=self.device_id,
-            l1_small_size=32768,
+            l1_small_size=l1_small_size,
             trace_region_size=1605632 if self.use_trace else ttnn._ttnn.device.DEFAULT_TRACE_REGION_SIZE,
             num_command_queues=2 if self.use_2cq else 1,
         )
@@ -675,7 +961,11 @@ class BackendTTNN(backend.Backend):
             use_trace=self.use_trace,
             use_2cq=self.use_2cq,
         )
-        self.model_runner.load()
+        try:
+            self.model_runner.load(model_path)
+        except Exception:
+            self.close()
+            raise
 
         self.inputs = inputs or ["image"]
         self.outputs = outputs or ["output"]
@@ -744,17 +1034,25 @@ class BackendTTNN(backend.Backend):
             return self.model_runner.dummy_output()
         return self.model_runner._collect(host_out)
 
-    def __del__(self):
-        # Release model runner and device resources on destruction.
+    def finish_run(self):
+        if self.model_type == DeepLabV3PlusRunner.model_type:
+            failed_samples = self.model_runner.failed_samples
+            self.close()
+            if failed_samples:
+                raise RuntimeError(f"DeepLabV3+ failed to produce {failed_samples} sample responses")
+
+    def close(self):
         if self.device is None:
             return
         try:
             if self.model_runner is not None:
                 self.model_runner.release()
-        except Exception:
-            pass
-
-        try:
+        finally:
             ttnn.CloseDevice(self.device)
+            self.device = self.model_runner = None
+
+    def __del__(self):
+        try:
+            self.close()
         except Exception:
             pass

@@ -87,6 +87,13 @@ with open(output_path) as f:
 mlcr run --tags=get,dataset,object-detection,coco,_val,_2017 --to=./data/coco
 ```
 
+#### ADE20K
+
+```
+# (at $TT_METAL_HOME/../mlperf)
+wget -c -P ./data https://data.csail.mit.edu/places/ADEchallenge/ADEChallengeData2016.zip && unzip -jnq ./data/ADEChallengeData2016.zip 'ADEChallengeData2016/images/validation/*.jpg' -d ./data/ade20k
+```
+
 ### Run Benchmark
 
 run below command at `/vision/classification_and_detection` (if you add `--accuracy`, then it provides acc/mAP/…)
@@ -106,7 +113,13 @@ python python/main.py --profile vit-ttnn-trace-2cq --scenario Offline --dataset-
 #### YOLOv8s
 
 ```
-python python/main.py --profile yolo-ttnn-trace --scenario Offline --dataset-path mlperf/data/coco/ --model dummy --threads 1
+python python/main.py --profile yolov8s-ttnn-trace --scenario Offline --dataset-path mlperf/data/coco/ --model dummy --threads 1
+```
+
+#### DeepLabV3+ MobileNetV2
+
+```
+python python/main.py --profile deeplabv3plus-mobilenetv2-ttnn-2cq --scenario SingleStream --dataset-path ../../data/ade20k --model dummy --threads 1
 ```
 
 ## Step for Language Model

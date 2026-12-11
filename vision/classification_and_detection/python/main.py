@@ -32,6 +32,7 @@ MILLI_SEC = 1000
 
 # the datasets we support
 SUPPORTED_DATASETS = {
+    "segmentation-images": (None, None, None, {}),
     "imagenet": (
         imagenet.Imagenet,
         dataset.pre_process_vgg,
@@ -248,6 +249,14 @@ SUPPORTED_PROFILES = {
         "max-batchsize": 1,
     },
     # ttnn
+    "deeplabv3plus-mobilenetv2-ttnn-2cq": {
+        "inputs": "image",
+        "outputs": "mask",
+        "dataset": "segmentation-images",
+        "backend": "deeplabv3plus-mobilenetv2-ttnn-2cq",
+        "model-name": "deeplabv3plus-mobilenetv2",
+        "max-batchsize": 1,
+    },
     "resnet50-ttnn-trace": {
         "inputs": "image",
         "outputs": "output",
@@ -464,7 +473,7 @@ def get_backend(backend):
             model_type=backend.split("-", 1)[0],
             device_id=0,
             batch_size=SUPPORTED_PROFILES[backend]["max-batchsize"],
-            use_trace=True,
+            use_trace="-trace" in backend,
             use_2cq=True if "-2cq" in backend else False,
         )
     else:
@@ -488,6 +497,7 @@ class RunnerBase:
         self.take_accuracy = False
         self.ds = ds
         self.model = model
+        self.response_dtype = getattr(model, "response_dtype", np.float32)
         self.post_process = post_proc
         self.threads = threads
         self.take_accuracy = False
@@ -523,12 +533,15 @@ class RunnerBase:
             response_array_refs = []
             response = []
             for idx, query_id in enumerate(qitem.query_id):
-                response_array = array.array(
-                    "B", np.array(processed_results[idx], np.float32).tobytes()
-                )
-                response_array_refs.append(response_array)
-                bi = response_array.buffer_info()
-                response.append(lg.QuerySampleResponse(query_id, bi[0], bi[1]))
+                result = processed_results[idx]
+                if self.response_dtype is np.uint8:
+                    response_buffer = np.ascontiguousarray(result, dtype=np.uint8)
+                    address, size = response_buffer.ctypes.data, response_buffer.nbytes
+                else:
+                    response_buffer = array.array("B", np.array(result, np.float32).tobytes())
+                    address, size = response_buffer.buffer_info()
+                response_array_refs.append(response_buffer)
+                response.append(lg.QuerySampleResponse(query_id, address, size))
             lg.QuerySamplesComplete(response)
 
     def enqueue(self, query_samples):
@@ -729,6 +742,8 @@ def main():
 
     # find backend
     backend = get_backend(args.backend)
+    if hasattr(backend, "validate_args"):
+        backend.validate_args(args)
 
     # If TVM, pass max_batchsize to the backend
     if args.backend.startswith("tvm"):
@@ -748,6 +763,8 @@ def main():
 
     # dataset to use
     wanted_dataset, pre_proc, post_proc, kwargs = SUPPORTED_DATASETS[args.dataset]
+    if wanted_dataset is None:
+        wanted_dataset, post_proc = backend.dataset_adapter()
     if args.use_preprocessed_dataset:
         pre_proc = None
     ds = wanted_dataset(
@@ -845,6 +862,8 @@ def main():
     # mlperf.conf is automatically loaded by the loadgen
     # settings.FromConfig(mlperf_conf, args.model_name, args.scenario)
     settings.FromConfig(user_conf, args.model_name, args.scenario)
+    if hasattr(model, "configure_loadgen"):
+        model.configure_loadgen(settings, args.user_conf)
     settings.scenario = scenario
     settings.mode = lg.TestMode.PerformanceOnly
     if args.accuracy:
@@ -906,6 +925,8 @@ def main():
     runner.finish()
     lg.DestroyQSL(qsl)
     lg.DestroySUT(sut)
+    if hasattr(model, "finish_run"):
+        model.finish_run()
 
     #
     # write final results
